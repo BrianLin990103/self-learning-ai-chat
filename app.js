@@ -25,11 +25,11 @@ async function getAllMemories() {
   });
 }
 
-async function addMemoryRecord(text, vector) {
+async function addMemoryRecord(text) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).add({ text, vector, createdAt: Date.now() });
+    tx.objectStore(STORE_NAME).add({ text, createdAt: Date.now() });
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -55,21 +55,51 @@ async function clearAllMemories() {
   });
 }
 
-function cosineSimilarity(a, b) {
-  let dot = 0, normA = 0, normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
+function tokenize(text) {
+  const clean = text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const tokens = new Map();
+  for (let i = 0; i < clean.length; i++) {
+    const unigram = clean[i];
+    tokens.set(unigram, (tokens.get(unigram) || 0) + 1);
+    if (i < clean.length - 1) {
+      const bigram = clean.slice(i, i + 2);
+      tokens.set(bigram, (tokens.get(bigram) || 0) + 2);
+    }
   }
+  return tokens;
+}
+
+function textSimilarity(a, b) {
+  const mapA = tokenize(a);
+  const mapB = tokenize(b);
+  let dot = 0, normA = 0, normB = 0;
+  for (const [k, v] of mapA) {
+    normA += v * v;
+    if (mapB.has(k)) dot += v * mapB.get(k);
+  }
+  for (const v of mapB.values()) normB += v * v;
   return dot / (Math.sqrt(normA) * Math.sqrt(normB) || 1);
 }
 
+async function searchWeb(query) {
+  try {
+    const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+    if (!res.ok) return '';
+    const data = await res.json();
+    if (!data.results || data.results.length === 0) return '';
+    return data.results
+      .map((r, i) => `[${i + 1}] ${r.title}: ${r.snippet}`)
+      .join('\n');
+  } catch {
+    return '';
+  }
+}
+
 const worker = new Worker('./worker.js', { type: 'module' });
+const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
 const modelSelect = document.getElementById('model-select');
 const loadModelBtn = document.getElementById('load-model-btn');
-const deviceBadge = document.getElementById('device-badge');
 const modelStatus = document.getElementById('model-status');
 const progressWrap = document.getElementById('progress-wrap');
 const progressFill = document.getElementById('progress-fill');
@@ -80,40 +110,35 @@ const teachInput = document.getElementById('teach-input');
 const teachBtn = document.getElementById('teach-btn');
 const clearMemoryBtn = document.getElementById('clear-memory-btn');
 const messagesEl = document.getElementById('messages');
+const emptyChat = document.getElementById('empty-chat');
 const chatForm = document.getElementById('chat-form');
 const chatInput = document.getElementById('chat-input');
 const sendBtn = document.getElementById('send-btn');
+const webToggle = document.getElementById('web-toggle');
 const toggleSidebar = document.getElementById('toggle-sidebar');
 const sidebar = document.getElementById('sidebar');
 
 let isReady = false;
 let isGenerating = false;
+let webSearchEnabled = true;
 let currentBotBubble = null;
 let currentBotMeta = null;
 let currentUserText = '';
 let chatHistory = [];
-let pendingEmbedCallbacks = new Map();
-let embedCounter = 0;
-
-if ('gpu' in navigator) {
-  deviceBadge.textContent = '支援 WebGPU 加速';
-} else {
-  deviceBadge.textContent = 'WASM 模式';
-}
 
 toggleSidebar?.addEventListener('click', () => {
   sidebar.classList.toggle('open');
+});
+
+webToggle?.addEventListener('click', () => {
+  webSearchEnabled = !webSearchEnabled;
+  webToggle.classList.toggle('active', webSearchEnabled);
 });
 
 async function refreshMemoriesUI() {
   const memories = await getAllMemories();
   memoryCountEl.textContent = memories.length;
   memoryListEl.innerHTML = '';
-
-  if (memories.length === 0) {
-    memoryListEl.innerHTML = '<div class="empty-memory">尚無記憶。開始聊天後，AI 會自動從對話中學習你的偏好與知識！</div>';
-    return;
-  }
 
   for (const m of memories.slice().reverse()) {
     const item = document.createElement('div');
@@ -123,7 +148,6 @@ async function refreshMemoriesUI() {
     const del = document.createElement('button');
     del.className = 'memory-del';
     del.textContent = '✕';
-    del.title = '刪除此記憶';
     del.onclick = async () => {
       await deleteMemoryRecord(m.id);
       refreshMemoriesUI();
@@ -133,22 +157,15 @@ async function refreshMemoriesUI() {
   }
 }
 
-function requestEmbedding(text) {
-  return new Promise((resolve) => {
-    const id = ++embedCounter;
-    pendingEmbedCallbacks.set(id, resolve);
-    worker.postMessage({ type: 'embed', payload: { id, text } });
-  });
-}
-
 async function learnFact(text) {
-  if (!isReady || !text.trim()) return;
-  const vector = await requestEmbedding(text.trim());
-  await addMemoryRecord(text.trim(), vector);
+  if (!text.trim()) return;
+  await addMemoryRecord(text.trim());
   await refreshMemoriesUI();
 }
 
 function appendMessage(role, content) {
+  if (emptyChat) emptyChat.style.display = 'none';
+
   const wrapper = document.createElement('div');
   wrapper.className = `msg ${role}`;
   const bubble = document.createElement('div');
@@ -171,32 +188,26 @@ function appendMessage(role, content) {
 loadModelBtn.addEventListener('click', () => {
   isReady = false;
   loadModelBtn.disabled = true;
-  modelStatus.textContent = '下載中...';
+  modelStatus.textContent = '連線中...';
   progressWrap.classList.remove('hidden');
   progressFill.style.width = '5%';
-  progressLabel.textContent = '正在連線至 Hugging Face...';
+  progressLabel.textContent = '準備中...';
 
   worker.postMessage({
     type: 'init',
-    payload: { modelId: modelSelect.value },
+    payload: { modelId: modelSelect.value, isMobile },
   });
 });
 
 teachBtn.addEventListener('click', async () => {
   const text = teachInput.value.trim();
   if (!text) return;
-  if (!isReady) {
-    alert('請先下載並啟動本地模型，才能將文字轉為語意記憶向量！');
-    return;
-  }
-  teachBtn.disabled = true;
   await learnFact(text);
   teachInput.value = '';
-  teachBtn.disabled = false;
 });
 
 clearMemoryBtn.addEventListener('click', async () => {
-  if (confirm('確定要清空所有已學習的記憶嗎？')) {
+  if (confirm('確定要清空記憶嗎？')) {
     await clearAllMemories();
     refreshMemoriesUI();
   }
@@ -213,42 +224,42 @@ chatForm.addEventListener('submit', async (e) => {
   sendBtn.disabled = true;
 
   appendMessage('user', userInput);
-  const botMsg = appendMessage('assistant', '思考與檢索記憶中...');
+  const botMsg = appendMessage('assistant', webSearchEnabled ? '搜尋網路中...' : '');
   currentBotBubble = botMsg.bubble;
   currentBotMeta = botMsg.meta;
 
-  const memories = await getAllMemories();
-  let retrieved = [];
-  if (memories.length > 0) {
-    const qVec = await requestEmbedding(userInput);
-    retrieved = memories
-      .map((m) => ({ text: m.text, score: cosineSimilarity(qVec, m.vector) }))
-      .filter((m) => m.score > 0.42)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 3);
-  }
+  const [memories, webContext] = await Promise.all([
+    getAllMemories(),
+    webSearchEnabled ? searchWeb(userInput) : Promise.resolve(''),
+  ]);
+
+  const retrieved = memories
+    .map((m) => ({ text: m.text, score: textSimilarity(userInput, m.text) }))
+    .filter((m) => m.score > 0.15)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3);
 
   const memoryPrompt = retrieved.length
-    ? `\n\n以下是你從過去對話中學到的相關記憶，請優先參考：\n${retrieved.map((r) => `- ${r.text}`).join('\n')}`
+    ? `\n\n背景記憶：\n${retrieved.map((r) => `- ${r.text}`).join('\n')}`
     : '';
 
-  const systemPrompt = `你是一個運行在瀏覽器本地端、會越聊越聰明的繁體中文 AI 助手。回答請清晰、自然且有幫助。${memoryPrompt}`;
+  const webPrompt = webContext
+    ? `\n\n即時網路搜尋結果（請優先參考）：\n${webContext}`
+    : '';
 
-  const recentHistory = chatHistory.slice(-6);
+  const systemPrompt = `你是一個繁體中文 AI 助手，回答請清晰、自然且有幫助。${memoryPrompt}${webPrompt}`;
+
+  const recentHistory = chatHistory.slice(-4);
   const messages = [
     { role: 'system', content: systemPrompt },
     ...recentHistory,
     { role: 'user', content: userInput },
   ];
 
-  if (retrieved.length > 0) {
-    currentBotMeta.textContent = `已套用 ${retrieved.length} 條歷史記憶`;
-  }
-
   currentBotBubble.textContent = '';
   worker.postMessage({
     type: 'chat',
-    payload: { userInput, messages },
+    payload: { messages },
   });
 });
 
@@ -262,33 +273,26 @@ chatInput.addEventListener('keydown', (e) => {
 worker.onmessage = async (event) => {
   const { type, ...data } = event.data;
 
-  if (type === 'device') {
-    deviceBadge.textContent = data.device === 'webgpu' ? 'WebGPU 硬體加速' : 'WASM 模式';
+  if (type === 'status') {
+    modelStatus.textContent = data.text;
   }
 
   if (type === 'progress') {
     const pct = Math.round(data.progress);
     progressFill.style.width = `${pct}%`;
-    progressLabel.textContent = `下載 ${data.file} (${pct}%)`;
+    const shortFile = data.file ? data.file.split('/').pop() : '';
+    progressLabel.textContent = shortFile ? `${shortFile} (${pct}%)` : `${pct}%`;
   }
 
   if (type === 'ready') {
     isReady = true;
     loadModelBtn.disabled = false;
-    loadModelBtn.textContent = '重新載入模型';
-    modelStatus.textContent = '已就緒';
+    loadModelBtn.textContent = '切換模型';
+    modelStatus.textContent = '就緒';
     progressWrap.classList.add('hidden');
     chatInput.disabled = false;
-    chatInput.placeholder = '輸入訊息（按 Enter 送出，Shift+Enter 換行）...';
     sendBtn.disabled = false;
-  }
-
-  if (type === 'embedded') {
-    const cb = pendingEmbedCallbacks.get(data.id);
-    if (cb) {
-      pendingEmbedCallbacks.delete(data.id);
-      cb(data.vector);
-    }
+    sidebar.classList.remove('open');
   }
 
   if (type === 'token' && currentBotBubble) {
@@ -307,17 +311,18 @@ worker.onmessage = async (event) => {
     if (currentBotMeta) {
       const btn = document.createElement('button');
       btn.className = 'remember-btn';
-      btn.textContent = '👍 強化記憶這段對話';
+      btn.textContent = '👍';
+      btn.title = '記住';
       btn.onclick = async () => {
         btn.disabled = true;
-        btn.textContent = '已強化記憶 ✓';
-        await learnFact(`重點知識：關於「${currentUserText.slice(0, 40)}」，正確回答重點是「${reply.slice(0, 100)}」`);
+        btn.textContent = '✓';
+        await learnFact(`重點：「${currentUserText.slice(0, 40)}」→「${reply.slice(0, 100)}」`);
       };
       currentBotMeta.appendChild(btn);
     }
 
     if (currentUserText.length >= 12) {
-      await learnFact(`使用者曾問及：「${currentUserText.slice(0, 60)}」，AI 結論：「${reply.slice(0, 80)}」`);
+      await learnFact(`「${currentUserText.slice(0, 60)}」→「${reply.slice(0, 80)}」`);
     }
   }
 
@@ -325,8 +330,8 @@ worker.onmessage = async (event) => {
     isGenerating = false;
     sendBtn.disabled = false;
     loadModelBtn.disabled = false;
-    modelStatus.textContent = '發生錯誤';
-    appendMessage('assistant', `⚠️ 錯誤：${data.message}`);
+    modelStatus.textContent = '錯誤';
+    appendMessage('assistant', `錯誤：${data.message}`);
   }
 };
 
